@@ -340,6 +340,20 @@ async function extractAbyssStream(playerUrl: string, pageUrl: string, isSub: boo
 
 // --- SEARCH & SCRAPE ---
 
+function normalizeSearchText(value: string): string {
+    return String(value || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+}
+
+function extractSlugFromHref(href: string): string {
+    const match = href.match(/\/(?:movies|film)\/([^/?#]+)/i);
+    return match ? normalizeSearchText(decodeURIComponent(match[1])) : '';
+}
+
 async function searchGuardaflix(query: string, year: string): Promise<string | null> {
     try {
         // Usa ricerca diretta /?s=
@@ -352,10 +366,12 @@ async function searchGuardaflix(query: string, year: string): Promise<string | n
         const $ = cheerio.load(res.data);
 
         // Normalizza query per matching
-        const queryLower = query.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const queryNorm = normalizeSearchText(query);
+        const queryTokens = queryNorm.split(' ').filter(Boolean);
 
-        // Cerca tutti i link che potrebbero essere risultati film
-        const allLinks: { href: string, text: string }[] = [];
+        // Cerca tutti i link che potrebbero essere risultati film.
+        // Gli anchor di questa ricerca sono vuoti: titolo e anno stanno nella card.
+        const allLinks: { href: string, text: string, year: string }[] = [];
         $('a[href*="/movies/"], a[href*="/film/"]').each((_, el) => {
             const href = $(el).attr('href');
             if (!href || href === '#') return;
@@ -363,35 +379,59 @@ async function searchGuardaflix(query: string, year: string): Promise<string | n
             if (/\/movies?\/?$/i.test(href) || /\/film\/?$/i.test(href)) return;
             if (!/\/(?:movies|film)\/[a-z0-9-]+/i.test(href)) return;
 
-            const text = $(el).text().trim();
-            allLinks.push({ href: href.startsWith('http') ? href : `${getTargetDomain()}${href}`, text });
+            const card = $(el).closest('article, .post, li, div');
+            const text = String(
+                $(el).attr('title')
+                || card.find('.entry-title').first().text()
+                || $(el).text()
+                || ''
+            ).replace(/\s+/g, ' ').trim();
+            const cardYear = String(card.find('.year').first().text() || '').match(/\b(19|20)\d{2}\b/)?.[0] || '';
+
+            const absoluteHref = href.startsWith('http') ? href : `${getTargetDomain()}${href}`;
+            allLinks.push({ href: absoluteHref, text, year: cardYear });
         });
 
         console.log('[Guardaflix] Found', allLinks.length, 'candidate links');
 
-        // Prima cerca match esatto
-        for (const { href, text } of allLinks) {
-            const textLower = text.toLowerCase().replace(/[^a-z0-9]/g, '');
-            const hrefLower = href.toLowerCase();
+        // Assegna un punteggio ai risultati: match esatti di titolo/slug prima,
+        // poi match per token. Evita falsi positivi da sottostringhe
+        // (es. "Barbie" dentro "barbiere").
+        const containsAllTokens = (tokens: string[]) =>
+            queryTokens.length > 0 && queryTokens.every(token => tokens.includes(token));
 
-            if (textLower.includes(queryLower) || hrefLower.includes(queryLower)) {
-                if (year && (text.includes(year) || href.includes(year))) {
-                    console.log('[Guardaflix] Found with year match:', href);
-                    return href;
-                } else if (!year) {
-                    console.log('[Guardaflix] Found query match:', href);
-                    return href;
-                }
+        let best: { href: string, score: number } | null = null;
+        for (const { href, text, year: cardYear } of allLinks) {
+            const titleNorm = normalizeSearchText(text);
+            const titleTokens = titleNorm.split(' ').filter(Boolean);
+            const slugNorm = extractSlugFromHref(href);
+            const slugTokens = slugNorm.split(' ').filter(Boolean);
+
+            let score = 0;
+            if (titleNorm === queryNorm) score += 100;
+            else if (queryNorm && titleNorm.startsWith(`${queryNorm} `)) score += 70;
+            else if (containsAllTokens(titleTokens)) score += 50;
+
+            if (slugNorm === queryNorm) score += 80;
+            else if (queryNorm && slugNorm.startsWith(`${queryNorm} `)) score += 60;
+            else if (containsAllTokens(slugTokens)) score += 40;
+
+            if (score > 0 && year) {
+                if (cardYear === year) score += 30;
+                else if (cardYear) score -= 20;
+            }
+
+            if (score > 0 && (!best || score > best.score)) {
+                best = { href, score };
             }
         }
 
-        // Se nessun match con query, ritorna il primo link valido
-        if (allLinks.length > 0) {
-            console.log('[Guardaflix] Returning first valid link:', allLinks[0].href);
-            return allLinks[0].href;
+        if (best) {
+            console.log('[Guardaflix] Best match (score', best.score, '):', best.href);
+            return best.href;
         }
 
-        console.log('[Guardaflix] No results found in search page');
+        console.log('[Guardaflix] No confident match found in search page');
     } catch (e) {
         console.error(`[Guardaflix] Search failed: ${e}`);
     }

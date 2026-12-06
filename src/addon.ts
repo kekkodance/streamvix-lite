@@ -192,8 +192,15 @@ function createBuilder() {
                         return {
                             streams: res.map(st => ({
                                 title: st.name || 'VixSrc',
-                                url: st.streamUrl,
-                                behaviorHints: { proxyHeaders: { request: { Referer: 'https://vixsrc.to/', Origin: 'https://vixsrc.to' } } } as any
+                                url: st.streamUrl
+                                // Niente behaviorHints.proxyHeaders: VixSrc non richiede
+                                // Referer/Origin (verificato su master, varianti, audio,
+                                // chiave AES e segmenti). Su Android TV/Fire TV Stremio
+                                // instrada le URL con proxyHeaders nel suo server locale,
+                                // che va in stallo sulle playlist HLS servite in gzip
+                                // (le varianti vixsrc.to sono gzip): il player resta
+                                // bloccato in caricamento. Lasciando la URL diretta il
+                                // player la scarica da solo e decodifica il gzip.
                             }))
                         };
                     }, providerLabel('vixsrc')));
@@ -329,6 +336,9 @@ app.get(['/vixsynthetic', '/vixsynthetic.m3u8'], async (req: Request, res: Respo
         const text = await upstream.text();
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
         res.setHeader('Cache-Control', 'no-store');
+        // Permette a Stremio Web / hls.js di leggere la playlist senza passare
+        // dal proxy locale (che su Android TV va in stallo sui body gzip).
+        res.setHeader('Access-Control-Allow-Origin', '*');
         if (!/#EXT-X-STREAM-INF:/i.test(text)) return res.send(text);
 
         interface Variant { url: string; height: number; bandwidth: number; info: string; }

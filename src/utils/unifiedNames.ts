@@ -10,6 +10,7 @@ export interface UnifiedNameOptions {
   proxyOn: boolean; // Whether the delivered stream goes through proxy
   provider: string; // Provider key (vixsrc, animeunity, etc.)
   isFhdOrDual?: boolean; // Tag provider with HD marker (VixSrc dual/FHD etc.)
+  qualityLabel?: string; // Real detected quality (e.g. '720p'); falls back to '1080p' for FHD streams
   hideProviderInTitle?: boolean; // If true, do not include provider label in the title/desc
   langFlag?: string; // Optional: override language display (e.g. '🇮🇹' or '🇬🇧'). If absent falls back to isSub logic.
 }
@@ -52,8 +53,8 @@ export function buildUnifiedStreamName(opts: UnifiedNameOptions): string {
   
   if (!opts.hideProviderInTitle) {
     lines.push(providerLabel(opts.provider, opts.isFhdOrDual));
-  } else if (opts.isFhdOrDual) {
-    lines.push('1080p');
+  } else if (opts.qualityLabel) {
+    lines.push(opts.qualityLabel);
   }
   return lines.join('\n');
 }

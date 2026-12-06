@@ -122,14 +122,21 @@ export interface VixCloudStreamInfo {
   originalName?: string;
   // Detected audio language from master manifest (e.g. 'it', 'en')
   detectedLang?: string;
+  // Best vertical resolution advertised by the master manifest (e.g. 720, 1080)
+  detectedHeight?: number;
+}
+
+interface ManifestInfo {
+  langs: string[];
+  maxHeight: number | null;
 }
 
 /**
- * Fetches a master HLS manifest and parses available audio languages.
- * Returns an array of language codes (e.g. ['it', 'en']).
- * Safe: returns empty array on any error (network, parse, timeout).
+ * Fetches a master HLS manifest and parses available audio languages and the
+ * highest advertised video resolution.
+ * Safe: returns empty info on any error (network, parse, timeout).
  */
-async function parseManifestLanguages(masterUrl: string): Promise<string[]> {
+async function parseManifestInfo(masterUrl: string): Promise<ManifestInfo> {
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5000);
@@ -138,7 +145,7 @@ async function parseManifestLanguages(masterUrl: string): Promise<string[]> {
       signal: controller.signal as any
     });
     clearTimeout(timeout);
-    if (!res.ok) return [];
+    if (!res.ok) return { langs: [], maxHeight: null };
     const text = await res.text();
     const langs: string[] = [];
     const mediaRegex = /#EXT-X-MEDIA:[^\n]*/g;
@@ -152,11 +159,24 @@ async function parseManifestLanguages(masterUrl: string): Promise<string[]> {
         if (!langs.includes(lang)) langs.push(lang);
       }
     }
-    console.log(`[VixSrc][LangDetect] Lingue audio trovate: ${langs.length ? langs.join(', ') : 'nessuna (no EXT-X-MEDIA AUDIO)'}`);
-    return langs;
+
+    // The synthetic endpoint picks the highest RESOLUTION variant, so the
+    // maximum height here is the real quality advertised by the master.
+    let maxHeight: number | null = null;
+    const streamInfoRegex = /#EXT-X-STREAM-INF:[^\n]*/g;
+    while ((match = streamInfoRegex.exec(text)) !== null) {
+      const resMatch = match[0].match(/RESOLUTION=\d+x(\d+)/i);
+      if (resMatch) {
+        const height = parseInt(resMatch[1], 10);
+        if (height > 0 && (maxHeight === null || height > maxHeight)) maxHeight = height;
+      }
+    }
+
+    console.log(`[VixSrc][Manifest] Lingue audio: ${langs.length ? langs.join(', ') : 'nessuna (no EXT-X-MEDIA AUDIO)'} | Risoluzione max: ${maxHeight ? maxHeight + 'p' : 'non dichiarata'}`);
+    return { langs, maxHeight };
   } catch (e) {
-    console.warn('[VixSrc][LangDetect] Errore fetch/parse manifest:', (e as any)?.message || e);
-    return [];
+    console.warn('[VixSrc][Manifest] Errore fetch/parse manifest:', (e as any)?.message || e);
+    return { langs: [], maxHeight: null };
   }
 }
 
@@ -926,16 +946,21 @@ export async function getStreamContent(id: string, type: ContentType, config: Ex
         console.warn('[VixSrc][Direct][Normalize] Errore normalizzazione URL master:', (e as any)?.message || e);
       }
 
-      // Detect audio languages from master manifest
+      // Detect audio languages and real max resolution from master manifest
       let detectedLang: string | undefined;
+      let detectedHeight: number | undefined;
       try {
-        const langs = await parseManifestLanguages(finalStreamUrl);
-        if (langs.length > 0) {
-          detectedLang = langs.join(','); // store all languages comma-separated
+        const info = await parseManifestInfo(finalStreamUrl);
+        if (info.langs.length > 0) {
+          detectedLang = info.langs.join(','); // store all languages comma-separated
           console.log(`[VixSrc][Direct] Lingue audio rilevate: ${detectedLang}`);
         }
+        if (info.maxHeight) {
+          detectedHeight = info.maxHeight;
+          console.log(`[VixSrc][Direct] Risoluzione massima rilevata: ${detectedHeight}p`);
+        }
       } catch (e) {
-        console.warn('[VixSrc][Direct] Errore rilevamento lingua:', (e as any)?.message || e);
+        console.warn('[VixSrc][Direct] Errore rilevamento manifest:', (e as any)?.message || e);
       }
 
       return {
@@ -943,7 +968,8 @@ export async function getStreamContent(id: string, type: ContentType, config: Ex
         streamUrl: finalStreamUrl,
         referer: finalReferer,
         source: 'direct',
-        detectedLang
+        detectedLang,
+        detectedHeight
       };
 
     } catch (error: any) {
@@ -1093,15 +1119,16 @@ export async function getStreamContent(id: string, type: ContentType, config: Ex
     const syntheticUrl = `${usableAddonBase.replace(/\/$/, '')}/vixsynthetic.m3u8?src=${encodeURIComponent(masterUrl)}&lang=it&max=1&multi=1`;
     const directRef = streams.find(s => s.source === 'direct');
     const inheritedLang = directRef?.detectedLang || streams.find(s => s.source === 'proxy')?.detectedLang;
+    const inheritedHeight = directRef?.detectedHeight || streams.find(s => s.source === 'proxy')?.detectedHeight;
     if (haveDirect && directRef && masterUrl === directRef.streamUrl) {
-      return { name: directRef.name.replace(/\s*🔓FHD?$/, '').replace(/\s*🔓$/, '') + ' 🔓FHD', streamUrl: syntheticUrl, referer, source: 'direct', isSyntheticFhd: true, originalName: directRef.name, detectedLang: inheritedLang };
+      return { name: directRef.name.replace(/\s*🔓FHD?$/, '').replace(/\s*🔓$/, '') + ' 🔓FHD', streamUrl: syntheticUrl, referer, source: 'direct', isSyntheticFhd: true, originalName: directRef.name, detectedLang: inheritedLang, detectedHeight: inheritedHeight };
     }
     const proxyRef = streams.find(s => s.source === 'proxy');
     if (!haveDirect && proxyRef) {
       const baseName = proxyRef.name.replace(/\s*🔒FHD$/, '').replace(/\s*🔒$/, '').replace(/\s*🔓FHD?$/, '').replace(/\s*🔓$/, '').trim();
-      return { name: baseName + ' 🔓FHD', streamUrl: syntheticUrl, referer, source: 'direct', isSyntheticFhd: true, originalName: baseName, detectedLang: inheritedLang };
+      return { name: baseName + ' 🔓FHD', streamUrl: syntheticUrl, referer, source: 'direct', isSyntheticFhd: true, originalName: baseName, detectedLang: inheritedLang, detectedHeight: inheritedHeight };
     }
-    return { name: 'Synthetic 🔓FHD', streamUrl: syntheticUrl, referer, source: 'direct', isSyntheticFhd: true, detectedLang: inheritedLang };
+    return { name: 'Synthetic 🔓FHD', streamUrl: syntheticUrl, referer, source: 'direct', isSyntheticFhd: true, detectedLang: inheritedLang, detectedHeight: inheritedHeight };
   }
 
 
@@ -1150,7 +1177,6 @@ export async function getStreamContent(id: string, type: ContentType, config: Ex
   function finalize(list: VixCloudStreamInfo[]): VixCloudStreamInfo[] {
     return list.map(s => {
       try {
-        const isFhd = /[?&]h=1/.test(s.streamUrl) || /FHD/.test(s.name) || !!config.vixDual;
         const baseTitle = s.name
           .replace(/\s*🔓FHD?$/, '')
           .replace(/\s*🔒FHD?$/, '')
@@ -1173,6 +1199,12 @@ export async function getStreamContent(id: string, type: ContentType, config: Ex
           resolvedLangFlag = '';
         }
 
+        // Only show a quality label when the master actually declared it.
+        // No hard-coded 1080p fallback: better no label than a false one.
+        const qualityLabel = s.detectedHeight
+          ? `${s.detectedHeight}p`
+          : undefined;
+
         const unified = buildUnifiedStreamName({
           baseTitle: baseTitle || 'Titolo',
           isSub,
@@ -1180,21 +1212,10 @@ export async function getStreamContent(id: string, type: ContentType, config: Ex
           playerName: undefined,
           proxyOn,
           provider: 'vixsrc',
-          isFhdOrDual: isFhd,
+          qualityLabel,
           langFlag: resolvedLangFlag,
           hideProviderInTitle: true
         });
-        // PATCH: aggiungi linea fissa "🎦 1080p" SOLO per stream synthetic FHD VixSrc (isSyntheticFhd true)
-        if ((s as any).isSyntheticFhd) {
-          try {
-            const lines = unified.split('\n');
-            const already = lines.some(l => l.trim() === '🎦 1080p');
-            if (!already) {
-              lines.push('🎦 1080p');
-            }
-            return { ...s, name: lines.join('\n') };
-          } catch {/* ignore injection errors */ }
-        }
         return { ...s, name: unified };
       } catch { return s; }
     });
